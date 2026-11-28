@@ -379,7 +379,11 @@ impl BlossomClient {
             if hop == max_redirects
                 || !matches!(
                     response.status(),
-                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+                    StatusCode::MOVED_PERMANENTLY
+                        | StatusCode::FOUND
+                        | StatusCode::SEE_OTHER
+                        | StatusCode::TEMPORARY_REDIRECT
+                        | StatusCode::PERMANENT_REDIRECT
                 )
             {
                 return Err(Error::with_static_message(

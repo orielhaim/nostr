@@ -1028,6 +1028,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_follows_a_same_hash_cdn_redirect() {
+        use crate::transfer::DownloadOptions;
+        let hash = Sha256Hash::hash(b"content");
+        let (mut cdn, cdn_request) =
+            mock_server("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontent")
+                .await;
+        cdn.set_path(&format!("/uploads/blob/{hash}.bin"));
+        let (url, request) = mock_server(&format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )).await;
+        let mut output = Vec::new();
+        let downloaded = BlossomClient::new(url.clone())
+            .download_to(
+                url,
+                &mut output,
+                DownloadOptions {
+                    max_bytes: 7,
+                    expected_size: Some(7),
+                    expected_hash: Some(hash),
+                    max_redirects: 1,
+                },
+                |_| true,
+            )
+            .await
+            .unwrap();
+        request.await.unwrap();
+        assert!(
+            cdn_request
+                .await
+                .unwrap()
+                .starts_with(&format!("GET /uploads/blob/{hash}.bin "))
+        );
+        assert_eq!(downloaded.sha256, hash);
+        assert_eq!(output, b"content");
+    }
+
+    #[tokio::test]
     async fn upload_errors_distinguish_rejection_from_possible_remote_storage() {
         for (status, expected) in [
             ("403 Forbidden", ErrorKind::UploadRejected),
