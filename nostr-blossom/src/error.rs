@@ -18,6 +18,16 @@ opaquerr::define_kind! {
         Malformed => "input is malformed",
         /// Input is well-formed, but violates a protocol/library invariant.
         Invalid => "input violates a protocol/library invariant",
+        /// A configured transfer limit was exceeded.
+        Limit => "transfer limit exceeded",
+        /// Blob contents did not match the expected size or hash.
+        Integrity => "blob integrity check failed",
+        /// The upload may have stored the blob, but could not be confirmed.
+        UploadUncertain => "upload outcome is uncertain",
+        /// The server explicitly rejected the upload.
+        UploadRejected => "upload rejected",
+        /// Local transfer I/O failed.
+        Io => "local I/O failed",
         /// Anything not covered by the stable categories above.
         Other => "other error",
     }
@@ -29,6 +39,7 @@ opaquerr::define_error! {
 
     from {
         nostr::error::Error => ErrorKind::Protocol,
+        std::io::Error => ErrorKind::Io,
         reqwest::Error => ErrorKind::Http,
         header::InvalidHeaderValue => ErrorKind::Http,
         header::InvalidHeaderName => ErrorKind::Http,

@@ -7,8 +7,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bitcoin_hashes::sha256::Hash as Sha256Hash;
 use nostr::prelude::*;
 use nostr::types::Url;
-#[cfg(not(target_arch = "wasm32"))]
-use reqwest::header::LOCATION;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE};
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::redirect::Policy;
@@ -25,28 +23,34 @@ use crate::error::{Error, ErrorKind};
 /// <https://github.com/hzrd149/blossom>
 #[derive(Debug, Clone)]
 pub struct BlossomClient {
-    base_url: Url,
-    client: reqwest::Client,
+    pub(crate) base_url: Url,
+    pub(crate) client: reqwest::Client,
 }
 
 impl BlossomClient {
     /// Creates a new `BlossomClient` with the given base URL.
-    pub fn new(mut base_url: Url) -> Self {
+    pub fn new(base_url: Url) -> Self {
+        Self::with_http_builder(base_url, reqwest::Client::builder()).unwrap()
+    }
+
+    /// Configures the HTTP transport, including TLS, DNS and timeouts.
+    ///
+    /// On native targets the client handles redirects itself and disables automatic retries.
+    pub fn with_http_builder(
+        mut base_url: Url,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self, Error> {
         base_url.set_path("/");
         base_url.set_query(None);
         base_url.set_fragment(None);
-        Self {
-            base_url,
-            client: Self::build_client().unwrap(),
-        }
-    }
-
-    /// Builds the reqwest client
-    fn build_client() -> reqwest::Result<reqwest::Client> {
-        let builder = reqwest::Client::builder();
         #[cfg(not(target_arch = "wasm32"))]
-        let builder = builder.redirect(Policy::none());
-        builder.build()
+        let builder = builder
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never());
+        Ok(Self {
+            base_url,
+            client: builder.build()?,
+        })
     }
 
     /// Uploads a blob to the Blossom server.
@@ -78,47 +82,23 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
-        let url: Url = self.base_url.join("upload")?;
-
-        let hash: Sha256Hash = Sha256Hash::hash(&data);
-        let file_hashes: Vec<Sha256Hash> = vec![hash];
-
-        let data_len = data.len();
-        let mut request = self.client.put(url).body(data);
-        let mut headers = HeaderMap::new();
-
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(data_len));
-        headers.insert("X-SHA-256", HeaderValue::from_str(&hash.to_string())?);
-
-        if let Some(ct) = content_type {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_str(&ct)?);
-        }
-        Self::add_payment_header(&mut headers, payment)?;
-
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::Upload,
-                "Blossom upload authorization",
-                BlossomAuthorizationScope::BlobSha256Hashes(file_hashes),
-            );
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
-        }
-
-        request = request.headers(headers);
-
-        let response: Response = request.send().await?;
-
-        match response.status() {
-            StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
-                Ok(descriptor)
-            }
-            _ => Err(Error::response("Failed to upload blob", response)),
-        }
+        let hash = Sha256Hash::hash(&data);
+        let size = data.len() as u64;
+        let upload = crate::transfer::UploadRequest {
+            body: data.into(),
+            hash,
+            size,
+            content_type,
+        };
+        self.send_upload(
+            self.base_url.join("upload")?,
+            upload,
+            authorization_options,
+            signer,
+            payment,
+            || Ok(()),
+        )
+        .await
     }
 
     /// Checks whether the server would accept a blob upload without sending its body.
@@ -279,96 +259,31 @@ impl BlossomClient {
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
-        let url: Url = self.base_url.join(sha256.to_string().as_str())?;
-
-        let mut request = self.client.get(url);
-        let mut headers = HeaderMap::new();
-
+        let url = self.base_url.join(sha256.to_string().as_str())?;
         let verify_hash = range.is_none();
+        let mut headers = HeaderMap::new();
         if let Some(range_value) = range {
             headers.insert(RANGE, HeaderValue::from_str(&range_value)?);
         }
         Self::add_payment_header(&mut headers, payment)?;
-
-        if let Some(signer) = signer {
-            let default_auth = self.default_auth(
-                BlossomAuthorizationVerb::Get,
-                "Blossom get authorization",
-                BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
-            );
-            let final_auth = authorization_options
-                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
-                .unwrap_or(default_auth);
-            let auth_header = Self::build_auth_header(signer, final_auth).await?;
-            headers.insert(AUTHORIZATION, auth_header);
-        }
-
-        request = request.headers(headers.clone());
-
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut response: Response = request.send().await?;
-
-        // The trusted origin is the one the request was originally addressed
-        // to. Sensitive headers are only ever sent to this origin: as soon as
-        // a redirect leaves it (or downgrades to plain HTTP), they are
-        // permanently dropped for all the following hops.
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut trusted_origin: Option<Origin> = Some(self.base_url.origin());
-
-        #[cfg(not(target_arch = "wasm32"))]
-        for _ in 0..10 {
-            if !response.status().is_redirection() {
-                break;
-            }
-
-            let location = response.headers().get(LOCATION).ok_or_else(|| {
-                Error::with_static_message(
-                    ErrorKind::Invalid,
-                    "Redirect response missing 'Location' header",
-                )
-            })?;
-            let next_url = response.url().join(location.to_str()?)?;
-            if !next_url.as_str().contains(&sha256.to_string()) {
-                return Err(Error::with_static_message(
-                    ErrorKind::Invalid,
-                    "Redirect URL does not contain SHA256",
-                ));
-            }
-
-            // Drop sensitive headers if the hop leaves the trusted origin or
-            // downgrades from HTTPS to plain HTTP. The decision is sticky: a
-            // later same-origin hop must not re-attach them.
-            let is_trusted =
-                trusted_origin.as_ref() == Some(&next_url.origin()) && next_url.scheme() == "https";
-            if !is_trusted {
-                headers.remove(AUTHORIZATION);
-                if let Some(payment) = payment {
-                    headers.remove(format!("X-{}", payment.method).as_str());
-                }
-                trusted_origin = None;
-            }
-
-            response = self
-                .client
-                .get(next_url)
-                .headers(headers.clone())
-                .send()
-                .await?;
-        }
-
-        if response.status().is_redirection() {
-            return Err(Error::with_static_message(
-                ErrorKind::Invalid,
-                "Too many blob redirects",
-            ));
-        }
-
+        self.add_authorization_header(
+            &mut headers,
+            BlossomAuthorizationVerb::Get,
+            "Blossom get authorization",
+            BlossomAuthorizationScope::BlobSha256Hashes(vec![sha256]),
+            authorization_options,
+            signer,
+        )
+        .await?;
+        let response = self
+            .get_response(url, headers, Some(sha256), 10, |_| true, payment)
+            .await?;
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
                 let data = response.bytes().await?.to_vec();
                 if verify_hash && Sha256Hash::hash(&data) != sha256 {
                     return Err(Error::with_static_message(
-                        ErrorKind::Invalid,
+                        ErrorKind::Integrity,
                         "Downloaded blob does not match requested SHA256",
                     ));
                 }
@@ -653,14 +568,21 @@ impl BlossomClient {
         author_servers: impl IntoIterator<Item = Url>,
         fallback_servers: impl IntoIterator<Item = Url>,
     ) -> Result<Vec<u8>, Error> {
-        let client = reqwest::Client::new();
         for candidate in uri.candidate_urls(author_servers, fallback_servers) {
-            let Ok(response) = client.get(candidate).send().await else {
+            let Ok(response) = self
+                .get_response(
+                    candidate,
+                    HeaderMap::new(),
+                    Some(uri.sha256),
+                    10,
+                    |_| true,
+                    None,
+                )
+                .await
+            else {
                 continue;
             };
-            if !response.status().is_success()
-                || !response.url().as_str().contains(&uri.sha256.to_string())
-            {
+            if !response.status().is_success() {
                 continue;
             }
             let Ok(data) = response.bytes().await else {
@@ -764,7 +686,7 @@ impl BlossomClient {
         Ok(())
     }
 
-    fn add_payment_header(
+    pub(crate) fn add_payment_header(
         headers: &mut HeaderMap,
         payment: Option<&BlossomPaymentProof>,
     ) -> Result<(), Error> {
@@ -794,7 +716,7 @@ impl BlossomClient {
     }
 
     /// Returns a default BlossomAuthorization object based on the parameters provided.
-    fn default_auth<T>(
+    pub(crate) fn default_auth<T>(
         &self,
         action: BlossomAuthorizationVerb,
         default_content: T,
@@ -828,17 +750,38 @@ impl BlossomClient {
     /// Helper function to build authorization header.
     ///
     /// <https://github.com/hzrd149/blossom/blob/master/buds/01.md>
-    async fn build_auth_header<T>(
+    pub(crate) async fn build_auth_header<T>(
         signer: &T,
         authz: BlossomAuthorization,
     ) -> Result<HeaderValue, Error>
     where
         T: AsyncGetPublicKey + AsyncSignEvent,
     {
-        let auth_event: Event = authz.finalize_async(signer).await?;
+        let public_key = signer
+            .get_public_key_async()
+            .await
+            .map_err(|error| Error::new(ErrorKind::Protocol, error))?;
+        let mut unsigned = authz
+            .into_event_builder()
+            .custom_created_at(Timestamp::now() - Duration::from_secs(1))
+            .finalize_unsigned(public_key);
+        let expected_id = unsigned.id();
+        let auth_event = signer
+            .sign_event_async(unsigned)
+            .await
+            .map_err(|error| Error::new(ErrorKind::Protocol, error))?;
+        if auth_event.id != expected_id {
+            return Err(Error::with_static_message(
+                ErrorKind::Protocol,
+                "Signer changed authorization event",
+            ));
+        }
+        auth_event.verify()?;
         let encoded_auth: String = URL_SAFE_NO_PAD.encode(auth_event.as_json());
         let value: String = format!("Nostr {}", encoded_auth);
-        Ok(HeaderValue::try_from(value)?)
+        let mut value = HeaderValue::try_from(value)?;
+        value.set_sensitive(true);
+        Ok(value)
     }
 }
 
@@ -932,49 +875,211 @@ mod tests {
 
     use super::*;
 
-    async fn mock_server(response: &'static str) -> (Url, JoinHandle<String>) {
+    async fn mock_server(response: &str) -> (Url, JoinHandle<String>) {
+        let (url, requests) = mock_server_sequence(vec![response.to_owned()]).await;
+        (
+            url,
+            tokio::spawn(async { requests.await.unwrap().remove(0) }),
+        )
+    }
+
+    async fn mock_server_sequence(responses: Vec<String>) -> (Url, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
-                .await
-                .expect("request deadline elapsed")
-                .unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                let read = timeout(Duration::from_secs(2), stream.read(&mut buffer))
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
                     .await
-                    .expect("read deadline elapsed")
+                    .expect("request deadline elapsed")
                     .unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(headers_end) =
-                    request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    let headers = String::from_utf8_lossy(&request[..headers_end]);
-                    let content_length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= headers_end + 4 + content_length {
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let read = timeout(Duration::from_secs(2), stream.read(&mut buffer))
+                        .await
+                        .expect("read deadline elapsed")
+                        .unwrap();
+                    if read == 0 {
                         break;
                     }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(headers_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..headers_end]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= headers_end + 4 + content_length {
+                            break;
+                        }
+                    }
                 }
+                stream.write_all(response.as_bytes()).await.unwrap();
+                requests.push(String::from_utf8(request).unwrap());
             }
-            stream.write_all(response.as_bytes()).await.unwrap();
-            String::from_utf8(request).unwrap()
+            requests
         });
         (
             Url::parse(&format!("http://{address}/ignored/path")).unwrap(),
             handle,
         )
+    }
+
+    #[tokio::test]
+    async fn seekable_upload_selects_endpoint_and_scopes_authorization() {
+        use crate::transfer::DownloadOptions;
+        let hash = Sha256Hash::hash(b"content");
+        let descriptor = format!(
+            r#"{{"url":"https://cdn.example/{hash}.bin","sha256":"{hash}","size":7,"type":"application/octet-stream","uploaded":1}}"#
+        );
+        for direct in [true, false] {
+            let methods = if direct {
+                "PUT, OPTIONS"
+            } else {
+                "GET, OPTIONS"
+            };
+            let discovery = format!(
+                "HTTP/1.1 204 No Content\r\nAllow: {methods}\r\nAccess-Control-Allow-Methods: {methods}\r\nConnection: close\r\n\r\n"
+            );
+            let upload = format!(
+                "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{descriptor}",
+                descriptor.len()
+            );
+            let (mut url, requests) = mock_server_sequence(vec![discovery, upload]).await;
+            let address =
+                std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), url.port().unwrap());
+            url.set_host(Some("blossom.example")).unwrap();
+            let client = BlossomClient::with_http_builder(
+                url,
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .resolve("blossom.example", address),
+            )
+            .unwrap();
+            let keys = Keys::generate();
+            let mut dispatched = false;
+            let result = client
+                .upload_seekable(
+                    std::io::Cursor::new(b"content"),
+                    7,
+                    None,
+                    None,
+                    Some(&keys),
+                    || {
+                        dispatched = true;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(dispatched);
+            assert_eq!(result.sha256, hash);
+            let requests = requests.await.unwrap();
+            assert!(requests[0].starts_with(&format!("OPTIONS /{hash} ")));
+            let put = &requests[1];
+            let endpoint = if direct {
+                hash.to_string()
+            } else {
+                "upload".to_owned()
+            };
+            assert!(put.starts_with(&format!("PUT /{endpoint} ")));
+            assert!(put.ends_with("\r\n\r\ncontent"));
+            let token = put
+                .lines()
+                .find_map(|line| line.strip_prefix("authorization: Nostr "))
+                .unwrap();
+            let auth = Event::from_json(URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
+            auth.verify().unwrap();
+            assert!(auth.created_at < Timestamp::now());
+            assert_eq!(auth.pubkey, keys.public_key());
+            let tags: Vec<_> = auth.tags.iter().map(Tag::as_slice).collect();
+            assert!(tags.contains(&&["t".to_owned(), "upload".to_owned()][..]));
+            assert!(tags.contains(&&["server".to_owned(), "blossom.example".to_owned()][..]));
+            assert!(tags.contains(&&["x".to_owned(), hash.to_string()][..]));
+        }
+        let (url, request) =
+            mock_server("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontent")
+                .await;
+        let mut output = Vec::new();
+        let downloaded = BlossomClient::new(url.clone())
+            .download_to(
+                url,
+                &mut output,
+                DownloadOptions {
+                    max_bytes: 7,
+                    expected_size: Some(7),
+                    expected_hash: Some(hash),
+                    max_redirects: 0,
+                },
+                |_| true,
+            )
+            .await
+            .unwrap();
+        request.await.unwrap();
+        assert_eq!(downloaded.sha256, hash);
+        assert_eq!(output, b"content");
+    }
+
+    #[tokio::test]
+    async fn upload_errors_distinguish_rejection_from_possible_remote_storage() {
+        for (status, expected) in [
+            ("403 Forbidden", ErrorKind::UploadRejected),
+            ("500 Internal Server Error", ErrorKind::UploadUncertain),
+            ("201 Created", ErrorKind::UploadUncertain),
+            ("307 Temporary Redirect", ErrorKind::UploadUncertain),
+        ] {
+            let (url, request) = mock_server(&format!(
+                "HTTP/1.1 {status}\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )).await;
+            let error = BlossomClient::new(url)
+                .upload_blob(b"content".to_vec(), None, None, None::<&Keys>)
+                .await
+                .unwrap_err();
+            request.await.unwrap();
+            assert_eq!(error.kind(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_download_rechecks_redirect_policy_and_bounds_chunked_bodies() {
+        use crate::transfer::DownloadOptions;
+        let hash = Sha256Hash::hash(b"content");
+        let options = DownloadOptions {
+            max_bytes: 3,
+            expected_size: None,
+            expected_hash: Some(hash),
+            max_redirects: 1,
+        };
+        let (url, request) = mock_server(&format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.2/{hash}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )).await;
+        let mut output = Vec::new();
+        let error = BlossomClient::new(url.clone())
+            .download_to(url, &mut output, options, |url| {
+                url.host_str() == Some("127.0.0.1")
+            })
+            .await
+            .unwrap_err();
+        request.await.unwrap();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        assert!(output.is_empty());
+        let (url, request) = mock_server(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\ncontent\r\n0\r\n\r\n"
+        ).await;
+        let error = BlossomClient::new(url.clone())
+            .download_to(url, &mut output, options, |_| true)
+            .await
+            .unwrap_err();
+        request.await.unwrap();
+        assert_eq!(error.kind(), ErrorKind::Limit);
+        assert!(output.is_empty());
     }
 
     #[tokio::test]
