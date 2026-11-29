@@ -19,13 +19,18 @@ pub fn server_urls(event: &Event) -> Vec<Url> {
         .collect()
 }
 
-/// Extracts the last 64-character hexadecimal SHA256 occurrence from a URL.
-pub fn extract_sha256(url: &str) -> Option<Sha256Hash> {
-    url.as_bytes()
-        .windows(64)
-        .rposition(|window| window.iter().all(u8::is_ascii_hexdigit))
-        .and_then(|position| url.get(position..position + 64))
-        .and_then(|hash| hash.parse().ok())
+/// Extracts a content address from the final URL path segment.
+///
+/// A blob filename consists of a complete SHA256 digest with an optional file
+/// extension. Hostnames, query parameters, and opaque asset IDs are ignored.
+pub fn extract_sha256(url: &Url) -> Option<Sha256Hash> {
+    let filename = url.path_segments()?.next_back()?;
+    let hash = match filename.split_once('.') {
+        Some((hash, extension)) if !extension.is_empty() => hash,
+        Some(_) => return None,
+        None => filename,
+    };
+    hash.parse().ok()
 }
 
 #[cfg(test)]
@@ -38,6 +43,27 @@ mod tests {
         let last = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553";
         let url = format!("https://cdn.example/{first}/media/{last}.pdf");
 
-        assert_eq!(extract_sha256(&url).unwrap().to_string(), last);
+        assert_eq!(
+            extract_sha256(&Url::parse(&url).unwrap())
+                .unwrap()
+                .to_string(),
+            last
+        );
+    }
+
+    #[test]
+    fn ignores_digests_outside_a_complete_blob_filename() {
+        let hash = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553";
+        for url in [
+            format!("https://cdn.example/{hash}0.png"),
+            format!("https://cdn.example/asset-{hash}.png"),
+            format!("https://cdn.example/{hash}/image.png"),
+            format!("https://cdn.example/image.png?hash={hash}"),
+        ] {
+            assert!(
+                extract_sha256(&Url::parse(&url).unwrap()).is_none(),
+                "{url}"
+            );
+        }
     }
 }

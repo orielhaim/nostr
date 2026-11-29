@@ -262,7 +262,7 @@ impl BlossomClient {
             .map_err(|error| Error::new(ErrorKind::UploadUncertain, error))?;
         if descriptor.sha256 != upload.hash
             || descriptor.size != upload.size
-            || extract_sha256(descriptor.url.path()) != Some(upload.hash)
+            || extract_sha256(&descriptor.url) != Some(upload.hash)
         {
             return Err(Error::with_static_message(
                 ErrorKind::UploadUncertain,
@@ -398,7 +398,7 @@ impl BlossomClient {
                     Error::with_static_message(ErrorKind::Invalid, "Missing blob redirect Location")
                 })?;
             let next = url.join(location.to_str()?)?;
-            if hash.is_none() || extract_sha256(next.path()) != hash {
+            if hash.is_none() || extract_sha256(&next) != hash {
                 return Err(Error::with_static_message(
                     ErrorKind::Integrity,
                     "Blob redirect must preserve SHA256",
